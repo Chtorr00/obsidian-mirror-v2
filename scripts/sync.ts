@@ -16,7 +16,7 @@ import sharp from 'sharp';
  */
 
 const WORKING_COPY_DIR = path.join(process.cwd(), 'om_docs', 'Obsidian Mirror');
-const LOCAL_ARCHIVE_ROOT = process.env.MIRROR_ARCHIVE_ROOT || 'C:\\Users\\markj\\OneDrive\\Documents\\ObsidianArchive\\Mirror\\2026\\Weblog-Sources';
+const LOCAL_ARCHIVE_ROOT = process.env.MIRROR_ARCHIVE_ROOT || 'C:\\Users\\markj\\OneDrive\\Documents\\ObsidianArchive\\4 - Published Articles';
 const ARCHIVE_VAULT_BATCHES = process.env.MIRROR_BATCH_ROOT || 'C:\\Users\\markj\\OneDrive\\Documents\\ObsidianArchive\\Obsidian Mirror\\';
 const PROJECT_SOURCES_DIR = path.join(process.cwd(), 'content', 'sources');
 const DATA_PATH = path.join(process.cwd(), 'lib', 'data.ts');
@@ -245,6 +245,21 @@ function ingestFromWorkingCopy(targetMonth: string, imagesDir?: string) {
 }
 
 /**
+ * Writes a file only if it does not exist or its normalized content has changed.
+ * Prevents unnecessary OneDrive and Git filesystem churn across hundreds of files.
+ */
+function writeFileIfChanged(filePath: string, content: string): boolean {
+    if (fs.existsSync(filePath)) {
+        const existing = fs.readFileSync(filePath, 'utf-8');
+        if (existing.replace(/\r\n/g, '\n') === content.replace(/\r\n/g, '\n')) {
+            return false;
+        }
+    }
+    fs.writeFileSync(filePath, content, 'utf-8');
+    return true;
+}
+
+/**
  * PHASE 2: Propagation to Live Content
  */
 async function propagateToLiveContent() {
@@ -259,40 +274,52 @@ async function propagateToLiveContent() {
         return;
     }
 
+    const articles = fs.readdirSync(vaultArticlesDir).filter(f => f.endsWith('.md'));
+    const articleSet = new Set(articles);
+
     if (!fs.existsSync(localArticlesDir)) {
         fs.mkdirSync(localArticlesDir, { recursive: true });
     } else {
+        // Remove only stale files that no longer exist in the Archive Vault
         const localFiles = fs.readdirSync(localArticlesDir);
         for (const f of localFiles) {
-            const fullPath = path.join(localArticlesDir, f);
-            if (fs.lstatSync(fullPath).isFile()) {
-                fs.unlinkSync(fullPath);
-            }
-        }
-    }
-
-    const articles = fs.readdirSync(vaultArticlesDir).filter(f => f.endsWith('.md'));
-    for (const file of articles) {
-        let content = fs.readFileSync(path.join(vaultArticlesDir, file), 'utf-8');
-        content = content.replace(/(\/images\/[^\s"'`\)]+)\.(png|jpg|jpeg)/gi, '$1.webp');
-        fs.writeFileSync(path.join(localArticlesDir, file), content, 'utf-8');
-    }
-
-    if (fs.existsSync(vaultGlossaryDir)) {
-        if (!fs.existsSync(localGlossaryDir)) {
-            fs.mkdirSync(localGlossaryDir, { recursive: true });
-        } else {
-            const localG = fs.readdirSync(localGlossaryDir);
-            for (const f of localG) {
-                const fullPath = path.join(localGlossaryDir, f);
+            if (!articleSet.has(f)) {
+                const fullPath = path.join(localArticlesDir, f);
                 if (fs.lstatSync(fullPath).isFile()) {
                     fs.unlinkSync(fullPath);
                 }
             }
         }
+    }
+
+    let updatedArticles = 0;
+    for (const file of articles) {
+        let content = fs.readFileSync(path.join(vaultArticlesDir, file), 'utf-8');
+        content = content.replace(/(\/images\/[^\s"'`\)]+)\.(png|jpg|jpeg)/gi, '$1.webp');
+        if (writeFileIfChanged(path.join(localArticlesDir, file), content)) {
+            updatedArticles++;
+        }
+    }
+
+    if (fs.existsSync(vaultGlossaryDir)) {
         const glossary = fs.readdirSync(vaultGlossaryDir).filter(f => f.endsWith('.md'));
+        const glossarySet = new Set(glossary);
+        if (!fs.existsSync(localGlossaryDir)) {
+            fs.mkdirSync(localGlossaryDir, { recursive: true });
+        } else {
+            const localG = fs.readdirSync(localGlossaryDir);
+            for (const f of localG) {
+                if (!glossarySet.has(f)) {
+                    const fullPath = path.join(localGlossaryDir, f);
+                    if (fs.lstatSync(fullPath).isFile()) {
+                        fs.unlinkSync(fullPath);
+                    }
+                }
+            }
+        }
         for (const file of glossary) {
-            fs.copyFileSync(path.join(vaultGlossaryDir, file), path.join(localGlossaryDir, file));
+            const gContent = fs.readFileSync(path.join(vaultGlossaryDir, file), 'utf-8');
+            writeFileIfChanged(path.join(localGlossaryDir, file), gContent);
         }
     }
 
@@ -332,13 +359,18 @@ async function propagateToLiveContent() {
                         }
                     }
                 }
+                // Remove any unoptimized duplicate .png/.jpg in public/images/ once .webp exists
+                const rawDuplicate = path.join(IMAGE_DIR, file);
+                if (fs.existsSync(webpDest) && fs.existsSync(rawDuplicate)) {
+                    try { fs.unlinkSync(rawDuplicate); } catch {}
+                }
             }
         }
         if (imageCount > 0) {
             console.log(`  ✓ Synced & optimized ${imageCount} new images to public/images/`);
         }
     }
-    console.log(`  ✓ Synced ${articles.length} articles to project.`);
+    console.log(`  ✓ Checked ${articles.length} articles (${updatedArticles} updated in project).`);
 }
 
 /**
@@ -447,10 +479,10 @@ function syncEngine() {
         });
 
         const newContent = `---\n${yaml.dump(frontmatter)}---\n${body}`;
-        fs.writeFileSync(filePath, newContent);
-        // Also update Master Archive if possible
+        writeFileIfChanged(filePath, newContent);
+        // Also update Master Archive only if content actually changed
         const masterPath = path.join(LOCAL_ARCHIVE_ROOT, 'articles', filename);
-        if (!IS_CI && fs.existsSync(masterPath)) fs.writeFileSync(masterPath, newContent);
+        if (!IS_CI && fs.existsSync(masterPath)) writeFileIfChanged(masterPath, newContent);
     }
 
     // Glossary

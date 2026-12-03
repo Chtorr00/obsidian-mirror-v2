@@ -1,5 +1,6 @@
 import os
 import glob
+import json
 import random
 import asyncio
 import argparse
@@ -9,17 +10,62 @@ import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 from google import genai
+from google.genai import types
 from dotenv import load_dotenv
 
-# Setup Gemini API
-load_dotenv()
+# Setup Gemini API & Model Registry
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ANTIGRAVITY_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", ".."))
+env_path = os.path.join(ANTIGRAVITY_ROOT, ".env")
+if os.path.exists(env_path):
+    load_dotenv(env_path, override=True)
+else:
+    load_dotenv()
+
+if os.environ.get("GEMINI_PERSONAL_API_KEY"):
+    os.environ["GEMINI_API_KEY"] = os.environ["GEMINI_PERSONAL_API_KEY"]
+
 api_key = os.environ.get("GEMINI_API_KEY")
 if not api_key:
     print("Error: GEMINI_API_KEY environment variable not found in .env or environment.")
     exit(1)
 
-client = genai.Client(api_key=api_key)
-DISCOVERY_MODEL = os.environ.get("ANTIGRAVITY_TIER_1_MODEL") or os.environ.get("ANTIGRAVITY_TIER_2_MODEL")
+client = genai.Client(
+    api_key=api_key,
+    http_options=types.HttpOptions(
+        timeout=45000,
+        retry_options=types.HttpRetryOptions(attempts=1)
+    )
+)
+
+REGISTRY_PATH = os.path.join(ANTIGRAVITY_ROOT, "_core", "bin", "model_registry.json")
+try:
+    with open(REGISTRY_PATH, 'r', encoding='utf-8') as _rf:
+        _reg = json.load(_rf)
+except Exception:
+    _reg = {}
+
+def _resolve_model(env_var: str, class_key: str) -> str:
+    val = os.environ.get(env_var)
+    if val:
+        return val
+    cls_cfg = _reg.get("classes", {}).get(class_key, {})
+    primary = cls_cfg.get("primary", "")
+    if primary and not primary.startswith("env:"):
+        return primary
+    for fb in cls_cfg.get("fallbacks", []):
+        if isinstance(fb, dict) and fb.get("model") and not fb["model"].startswith("env:"):
+            return fb["model"]
+    return f"env:{env_var}"
+
+DISCOVERY_MODEL = _resolve_model("ANTIGRAVITY_TIER_2_MODEL", "tier_2_reasoning")
+FALLBACK_MODEL = _resolve_model("ANTIGRAVITY_TIER_3_MODEL", "tier_3_grunt")
+
+def generate_with_fallback(prompt: str):
+    try:
+        return client.models.generate_content(model=DISCOVERY_MODEL, contents=prompt)
+    except Exception:
+        return client.models.generate_content(model=FALLBACK_MODEL, contents=prompt)
 
 def get_glossary_concepts(glossary_dir):
     """Read markdown files from the glossary directory to extract concepts."""
@@ -69,7 +115,7 @@ CRITICAL RULES:
 - Output ONLY the 3 search queries, one per line. Do not include numbers, bullet points, or quotes.
 """
     try:
-        response = client.models.generate_content(model=DISCOVERY_MODEL, contents=prompt)
+        response = generate_with_fallback(prompt)
         queries = [q.strip() for q in response.text.strip().split('\n') if q.strip()]
         # Clean up any bullet points or quotes if the model ignored instructions
         queries = [q.replace('"', '').replace('-', '').replace('*', '').strip() for q in queries]
@@ -140,7 +186,7 @@ Your task:
 Format your response in Markdown. Do NOT include Wikipedia, dictionary entries, or generic explainers. Only select news, features, or deep-dive analysis.
 """
     try:
-        response = client.models.generate_content(model=DISCOVERY_MODEL, contents=prompt)
+        response = generate_with_fallback(prompt)
         return response.text
     except Exception as e:
         print(f"Error scoring articles: {e}")
@@ -149,7 +195,7 @@ Format your response in Markdown. Do NOT include Wikipedia, dictionary entries, 
 def process_batch(batch, batch_index=0):
     """Process a single batch: generate queries, search, and score."""
     if batch_index > 0:
-        delay = batch_index * 45  # Stagger by 45 seconds per batch index to prevent DDG 403 Ratelimit
+        delay = batch_index * 4  # 4-second stagger between batches (Google News RSS)
         print(f"Staggering batch for {delay} seconds to avoid rate limits...")
         time.sleep(delay)
         
@@ -164,7 +210,7 @@ def process_batch(batch, batch_index=0):
     all_results = []
     for query in queries:
         print(f"Searching Google News for: {query}")
-        time.sleep(2) # Brief pause to be polite to Google
+        time.sleep(0.5)
         results = search_google_news(query)
         all_results.extend(results)
         
